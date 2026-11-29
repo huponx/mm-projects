@@ -30,7 +30,7 @@ help:
 		'make dict-testdata-status   how many seeded words and which export jobs the user has' \
 		'make test      go tests of identity, gatekeeper, dictionary, courier and the web checks' \
 		'' \
-		'WITH_COURIER=1 make up   also start courier and its worker' \
+		'WITH_COURIER=0 make up   skip courier and its worker (they run by default; mails are written to .local/mails)' \
 		'WITH_DICTIONARY=0 make up   do not start the dictionary service (and no .local/files)' \
 		'SETUP_ADMIN_PASSWORD=... make up   admin password (default in scripts/local.sh)'
 
@@ -98,7 +98,7 @@ upgrade:
 	done
 
 # What zip and replace leave out: local state, caches output.
-IGNORE := .local .memsearch .pnpm-store node_modules dist coverage .turbo .DS_Store .venv mm-deploy-diffs go-anki-deck protogen
+IGNORE := .local .memsearch .pnpm-store node_modules dist coverage .turbo .DS_Store .venv mm-deploy-diffs go-anki-deck
 # NAME is the name of the archive without the extension (make zip NAME=backup -> backup.ipx).
 NAME ?= t-projects
 IPX ?= $(NAME).ipx

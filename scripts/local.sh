@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the whole local stack from the workspace root (see LOCAL.md for what each part does and for the
-# manual steps): Postgres + Redis + schema (docker), identity, gatekeeper, dictionary and its worker, optionally courier, and the
+# manual steps): Postgres + Redis + schema (docker), identity, gatekeeper, dictionary and its worker, courier (its worker writes the mails to .local/mails), and the
 # web apps. Processes run in the background; pid files and logs live in .local/run.
 #
 #   scripts/local.sh up [backend|web]   start (default: everything), idempotent
@@ -11,12 +11,13 @@
 #   scripts/local.sh setup              (re)run identity-setup: first admin and the gateway client
 #   scripts/local.sh reset              wipe Postgres/Redis volumes (asks first), the local keys and the card files
 #
-# Variables: SETUP_ADMIN_PASSWORD (default below), WITH_COURIER=1 to start courier and its worker,
-# WITH_DICTIONARY=0 to skip the dictionary service (it is on by default). The card files of the dictionary
+# Variables: SETUP_ADMIN_PASSWORD (default below), WITH_COURIER=0 to skip courier and its worker (it is on by default: the mails of identity are
+# written to .local/mails as HTML and text files, nothing is sent), WITH_DICTIONARY=0 to skip the dictionary service (it is on by default). The card files of the dictionary
 # are files in .local/files (images/ and audio/); DICTIONARY_IMAGE_MAX_BYTES, _MAX_DIM, _MAX_PIXELS and _USER_QUOTA (and DICTIONARY_AUDIO_MAX_BYTES, _USER_QUOTA) exported before
 # `up` reach the service (the defaults apply otherwise). So do DICTIONARY_EXPORT_SYNC_MAX (words of a synchronous export,
 # above it the export is a job), DICTIONARY_EXPORT_MAX_BYTES (size of a deck, at least 65536), DICTIONARY_EXPORT_MAX_BYTES_CEILING,
 # DICTIONARY_EXPORT_PART_MAX_BYTES (size of a part of an export job), DICTIONARY_EXPORT_PART_MAX_BYTES_CEILING,
+# TLS=1 runs every gRPC hop over TLS (throwaway CA in .local/tls; TLS_WRONG_CA=1 breaks the trust on purpose).
 # DICTIONARY_EXPORT_JOB_BATCH_MAX and DICTIONARY_EXPORT_JOB_TTL (at least 1h); the export jobs and the cleanup run in
 # dictionary-worker (health :8083), which gets the DICTIONARY_EXPORT_* and the file limits too. Without it an export job stays queued. GATEKEEPER_UPSTREAM_MAX_RECV_BYTES reaches gatekeeper.
 set -euo pipefail
@@ -35,6 +36,33 @@ CLIENT_ID=gatekeeper-dev
 export ENV=local POSTGRES_HOST=localhost POSTGRES_DB=app POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres \
        POSTGRES_SSLMODE=disable REDIS_HOST=localhost
 
+# TLS=1: every gRPC hop runs over TLS (server-side only) with a throwaway CA and one certificate for localhost under
+# .local/tls, so the TLS path of the services can be smoke-tested. Default: plaintext. The certificate is made once;
+# delete .local/tls to make a new one. TLS_WRONG_CA=1 gives the clients another CA: every gRPC hop must then fail.
+tls_env() {
+  [ "${TLS:-0}" = 1 ] || return 0
+  need openssl
+  local d=$LOCAL/tls
+  if [ ! -f "$d/server.crt" ]; then
+    mkdir -p "$d"
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/ca.key" 2>/dev/null
+    openssl req -x509 -new -key "$d/ca.key" -days 30 -subj "/CN=local-dev-ca" -out "$d/ca.crt" 2>/dev/null
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/server.key" 2>/dev/null
+    openssl req -new -key "$d/server.key" -subj "/CN=localhost" -out "$d/server.csr" 2>/dev/null
+    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' >"$d/ext.cnf"
+    openssl x509 -req -in "$d/server.csr" -CA "$d/ca.crt" -CAkey "$d/ca.key" -CAcreateserial -days 30 -extfile "$d/ext.cnf" -out "$d/server.crt" 2>/dev/null
+    echo "  TLS: new CA and certificate in .local/tls"
+  fi
+  if [ "${TLS_WRONG_CA:-0}" = 1 ] && [ ! -f "$d/wrong-ca.crt" ]; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/wrong-ca.key" 2>/dev/null
+    openssl req -x509 -new -key "$d/wrong-ca.key" -days 30 -subj "/CN=wrong-ca" -out "$d/wrong-ca.crt" 2>/dev/null
+  fi
+  export GRPC_TLS_CERT_FILE=$d/server.crt GRPC_TLS_KEY_FILE=$d/server.key
+  if [ "${TLS_WRONG_CA:-0}" = 1 ]; then export GRPC_TLS_CA_FILE=$d/wrong-ca.crt; else export GRPC_TLS_CA_FILE=$d/ca.crt; fi
+  # the per-hop switches of the clients
+  export GATEKEEPER_UPSTREAM_INSECURE=false IDENTITY_INSECURE=false DICTIONARY_IDENTITY_INSECURE=false COURIER_INSECURE=false
+}
+
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
@@ -42,6 +70,8 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 compose() { (cd "$ROOT/db-migration" && docker compose "$@"); }
 
 alive() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
+
+tls_env
 
 # start_proc name dir command...: background process in its own process group, log in .local/run/<name>.log
 start_proc() {
@@ -94,6 +124,7 @@ keys() {
   [ -f "$LOCAL/session.key" ] || echo "k1:$(openssl rand -base64 32)" >"$LOCAL/session.key"
   [ -f "$LOCAL/gatekeeper.secret" ] || openssl rand -hex 16 >"$LOCAL/gatekeeper.secret"
   [ -f "$LOCAL/dictionary.secret" ] || openssl rand -hex 16 >"$LOCAL/dictionary.secret"
+  [ -f "$LOCAL/courier.secret" ] || openssl rand -hex 16 >"$LOCAL/courier.secret"
 }
 
 db() {
@@ -119,8 +150,14 @@ identity_env() {
   export IDENTITY_ISSUER=http://localhost:8080
   export IDENTITY_SIGNING_KEY_FILE=$LOCAL/k1.pem IDENTITY_SIGNING_KEY_ID=k1
   IDENTITY_MFA_KEY=$(cat "$LOCAL/mfa.key"); export IDENTITY_MFA_KEY
-  if [ "${WITH_COURIER:-0}" = 1 ]; then export COURIER_TARGET=localhost:9091; fi
+  if [ "${WITH_COURIER:-1}" = 1 ]; then export COURIER_TARGET=localhost:9091; fi
+  export IDENTITY_MFA_ISSUER_NAME=MoMoFamily # also the name at the top of every mail
+  export IDENTITY_RATE_LIMIT_FACTOR=${IDENTITY_RATE_LIMIT_FACTOR:-100} # local tests repeat sign ins, registrations and resets
+  export IDENTITY_ADMIN_URL=http://localhost:3002 # linked in the mail to the users who approve registrations
   export IDENTITY_SESSION_IDLE_TTL=48h
+  # passkeys: the RP ID is the host without the port, so the sign in pages (8080), the portal (3004) and the admin app (3002) share it
+  export IDENTITY_WEBAUTHN_RP_ID=localhost
+  export IDENTITY_WEBAUTHN_ORIGINS=http://localhost:8080,http://localhost:3004,http://localhost:3002
 }
 
 setup() {
@@ -131,16 +168,23 @@ setup() {
   build identity-setup "$ROOT/identity" ./cmd/identity-setup
   GATEKEEPER_CLIENT_SECRET=$(cat "$LOCAL/gatekeeper.secret") \
   DICTIONARY_CLIENT_SECRET=$(cat "$LOCAL/dictionary.secret") \
+  COURIER_CLIENT_SECRET=$(cat "$LOCAL/courier.secret") \
   SETUP_ADMIN_PASSWORD=$ADMIN_PASSWORD \
   SETUP_CONFIG='{"admin":{"email":"'"$ADMIN_EMAIL"'","keep_password":true},
     "clients":[{"id":"'"$CLIENT_ID"'","type":"confidential","resource":"gatekeeper","secret_env":"GATEKEEPER_CLIENT_SECRET",
       "redirect_uris":["http://localhost:8081/auth/callback"],
+      "backchannel_logout_uri":"http://localhost:8081/auth/backchannel-logout",
       "post_logout_uris":["http://localhost:3000/","http://localhost:3001/","http://localhost:3002/","http://localhost:3004/"],
       "grants":["authorization_code","refresh_token","client_credentials","urn:ietf:params:oauth:grant-type:token-exchange"]},
       {"id":"dictionary-dev","type":"confidential","resource":"dictionary","secret_env":"DICTIONARY_CLIENT_SECRET",
-      "grants":["client_credentials","urn:ietf:params:oauth:grant-type:token-exchange"]}],
+      "roles":["service_registrar"],
+      "grants":["client_credentials","urn:ietf:params:oauth:grant-type:token-exchange"]},
+      {"id":"courier-dev","type":"confidential","resource":"courier","secret_env":"COURIER_CLIENT_SECRET",
+      "roles":["service_registrar","user_directory"],"grants":["client_credentials"]}],
     "exchange_policies":[{"client":"'"$CLIENT_ID"'","audience":"identity","max_depth":1},
       {"client":"'"$CLIENT_ID"'","audience":"dictionary","max_depth":1},
+      {"client":"'"$CLIENT_ID"'","audience":"courier","max_depth":1},
+      {"client":"courier-dev","audience":"identity","max_depth":1},
       {"client":"dictionary-dev","audience":"identity","max_depth":2}]}' \
   "$BIN/identity-setup"
 }
@@ -159,10 +203,10 @@ identity() {
   export IDENTITY_UI_DIR="$ROOT/web/apps/auth/dist"
   # the "Create an account" link of the sign in page; a new account gets the role member (migration V36)
   export IDENTITY_REGISTRATION_ENABLED=true
-  # listed on /apps, where a sign in at identity itself (no application sent the user) ends
-  export IDENTITY_APPS="Admin Portal=http://localhost:3002|http://localhost:3002/logo.svg,Dict=http://localhost:3000|http://localhost:3000/logo.svg,Bill=http://localhost:3001"
+  # where a sign in at identity itself (no application sent the user) ends
+  export IDENTITY_PORTAL_URL="http://localhost:3004"
   build identity "$ROOT/identity" ./cmd/identity
-  start_proc identity "$ROOT/identity" "$BIN/identity"
+  start_proc identity "$ROOT/identity" env METRICS_ADDR=:9103 "$BIN/identity"
   wait_http http://localhost:8080/healthz identity
 }
 
@@ -173,8 +217,9 @@ gatekeeper() {
   build gatekeeper "$ROOT/gatekeeper" ./cmd/gatekeeper
   "$ROOT/gatekeeper/scripts/routes.sh" localhost:9090 localhost:9092 >"$RUN/routes.yaml"
   start_proc gatekeeper "$ROOT/gatekeeper" env \
-    PORT=8081 \
+    PORT=8081 METRICS_ADDR=:9104 \
     GATEKEEPER_PUBLIC_URL=http://localhost:8081 \
+    GATEKEEPER_PORTAL_URL=http://localhost:3004 \
     GATEKEEPER_UI_ORIGINS="http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3004" \
     GATEKEEPER_ROUTES_FILE="$RUN/routes.yaml" \
     GATEKEEPER_IDENTITY_ISSUER=http://localhost:8080 \
@@ -192,7 +237,7 @@ dictionary() {
   build dictionary "$ROOT/dictionary" ./cmd/dictionary
   build dictionary-worker "$ROOT/dictionary" ./cmd/dictionary-worker
   mkdir -p "$LOCAL/files"
-  start_proc dictionary "$ROOT/dictionary" env PORT=9092 DICTIONARY_FILES_DIR="$LOCAL/files" \
+  start_proc dictionary "$ROOT/dictionary" env PORT=9092 METRICS_ADDR=:9105 DICTIONARY_FILES_DIR="$LOCAL/files" \
     DICTIONARY_ISSUER=http://localhost:8080 DICTIONARY_JWKS_URL=http://localhost:8080/.well-known/jwks.json \
     DICTIONARY_IDENTITY_ADDR=localhost:9090 DICTIONARY_TOKEN_URL=http://localhost:8080/oauth2/token \
     DICTIONARY_CLIENT_ID=dictionary-dev DICTIONARY_CLIENT_SECRET="$(cat "$LOCAL/dictionary.secret")" \
@@ -205,7 +250,7 @@ dictionary() {
     ${DICTIONARY_EXPORT_JOB_TTL:+DICTIONARY_EXPORT_JOB_TTL=$DICTIONARY_EXPORT_JOB_TTL} \
     "$BIN/dictionary"
   # the export jobs and the cleanup: the limits are the ones of the API (the same variables)
-  start_proc dictionary-worker "$ROOT/dictionary" env HEALTH_ADDR=:8083 DICTIONARY_FILES_DIR="$LOCAL/files" \
+  start_proc dictionary-worker "$ROOT/dictionary" env HEALTH_ADDR=:8083 METRICS_ADDR=:9106 DICTIONARY_FILES_DIR="$LOCAL/files" \
     ${DICTIONARY_EXPORT_MAX_BYTES:+DICTIONARY_EXPORT_MAX_BYTES=$DICTIONARY_EXPORT_MAX_BYTES} \
     ${DICTIONARY_EXPORT_MAX_BYTES_CEILING:+DICTIONARY_EXPORT_MAX_BYTES_CEILING=$DICTIONARY_EXPORT_MAX_BYTES_CEILING} \
     ${DICTIONARY_EXPORT_PART_MAX_BYTES:+DICTIONARY_EXPORT_PART_MAX_BYTES=$DICTIONARY_EXPORT_PART_MAX_BYTES} \
@@ -224,15 +269,24 @@ dictionary() {
   die "dictionary did not start listening on :9092"
 }
 
+# A fixed VAPID pair for local Web Push, so `up` needs no setup. It is public (it is in the repo): never use it
+# outside this machine. Set VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY in the environment to use your own pair.
+LOCAL_VAPID_PUBLIC=BC2GKhGHk_XaLFuz1kYNu1uuJqNu5vZmWN3s9azbIklwq735q9yIaGuR4dlt84enLCRRmL39t9EhR4NW2SZtT8g
+LOCAL_VAPID_PRIVATE=bkcGlOVpTXzPlbsdLuAPvxV6CcZNyLm6fFaJdi1oR3I
+
 courier() {
   check_port 9091 courier
-  say "courier (gRPC 9091) and worker (health 8082)"
+  say "courier (gRPC 9091) and worker (health 8082, mails written to $LOCAL/mails)"
   build courier "$ROOT/courier" ./cmd/courier
   build courier-worker "$ROOT/courier" ./cmd/worker
-  start_proc courier "$ROOT/courier" env PORT=9091 "$BIN/courier"
-  start_proc courier-worker "$ROOT/courier" env HEALTH_ADDR=:8082 \
-    SMTP_HOST="${SMTP_HOST:-localhost}" SMTP_PORT="${SMTP_PORT:-1025}" SMTP_FROM="${SMTP_FROM:-noreply@example.com}" \
-    "$BIN/courier-worker"
+  start_proc courier "$ROOT/courier" env PORT=9091 METRICS_ADDR=:9101 WEBHOOK_ALLOW_PRIVATE=true IDENTITY_TARGET=localhost:9090 \
+    IDENTITY_TOKEN_URL=http://localhost:8080/oauth2/token IDENTITY_CLIENT_ID=courier-dev IDENTITY_CLIENT_SECRET="$(cat "$LOCAL/courier.secret")" \
+    COURIER_ISSUER=http://localhost:8080 COURIER_JWKS_URL=http://localhost:8080/.well-known/jwks.json \
+    VAPID_PUBLIC_KEY="${VAPID_PUBLIC_KEY:-$LOCAL_VAPID_PUBLIC}" "$BIN/courier"
+  start_proc courier-worker "$ROOT/courier" env HEALTH_ADDR=:8082 METRICS_ADDR=:9102 WEBHOOK_ALLOW_PRIVATE=true MAIL_DIR="$LOCAL/mails" \
+    MAIL_BRAND=MoMoFamily MAIL_LOGO_URL=http://localhost:8080/logo-mail.png \
+    VAPID_PUBLIC_KEY="${VAPID_PUBLIC_KEY:-$LOCAL_VAPID_PUBLIC}" VAPID_PRIVATE_KEY="${VAPID_PRIVATE_KEY:-$LOCAL_VAPID_PRIVATE}" \
+    VAPID_SUBJECT="${VAPID_SUBJECT:-mailto:dev@localhost}" "$BIN/courier-worker"
 }
 
 web() {
@@ -265,7 +319,7 @@ cmd_up() {
       identity
       gatekeeper
       if [ "${WITH_DICTIONARY:-1}" = 1 ]; then dictionary; fi
-      if [ "${WITH_COURIER:-0}" = 1 ]; then courier; fi
+      if [ "${WITH_COURIER:-1}" = 1 ]; then courier; fi
       ;;
   esac
   case "$what" in

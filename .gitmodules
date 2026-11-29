@@ -43,3 +43,6 @@
 [submodule "mm-deploy-diffs"]
 	path = mm-deploy-diffs
 	url = https://github.com/huponx/mm-deploy-diffs.git
+[submodule "mm-monitoring"]
+	path = mm-monitoring
+	url = https://github.com/huponx/mm-monitoring.git

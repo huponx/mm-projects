@@ -18,7 +18,8 @@ make down            # stop all processes; make down-backend / make down-web sto
 Then open http://localhost:3002 and sign in as `admin@example.com` with `Correct-Horse-Battery-9` (override with
 `SETUP_ADMIN_PASSWORD=... make up` the first time). Other targets: `make backend` (no web apps), `make web` (only the
 web apps), `make setup` (re-run `identity-setup`), `make reset` (wipe database and keys), `make test`, and
-`WITH_COURIER=1 make up` to start courier and its worker as well. It is `scripts/local.sh` underneath: it builds
+`WITH_COURIER=0 make up` to leave courier and its worker out (they run by default; every mail is written to
+`.local/mails/`). It is `scripts/local.sh` underneath: it builds
 the Go binaries into `.local/bin`, keeps keys in `.local/`, and writes pid files and logs to `.local/run/`. The manual
 steps below are what it automates.
 
@@ -47,7 +48,16 @@ large parts (the file is streamed through gatekeeper), start it with `DICTIONARY
 | courier worker health (optional) | 8082 | `HEALTH_ADDR` (default `:8081`, see below) |
 | web `dict` / `bill` / `admin` / `portal` | 3000 / 3001 / 3002 / 3004 | Vite dev servers |
 
-identity and gatekeeper use their defaults. The defaults of courier (gRPC 9090, worker health 8081) collide with
+Every process serves Prometheus metrics on its own `METRICS_ADDR` (the default `:9100` would collide), `curl localhost:<port>/metrics`:
+
+| Process | Metrics port |
+| --- | --- |
+| courier / courier worker | 9101 / 9102 |
+| identity | 9103 |
+| gatekeeper | 9104 |
+| dictionary / dictionary-worker | 9105 / 9106 |
+
+identity and gatekeeper use their defaults for the other ports. The defaults of courier (gRPC 9090, worker health 8081) collide with
 identity and the gateway, so `courier/.env.example` moves them to 9091 and 8082 (this guide sets them explicitly too).
 The test scripts use their own ports (identity 18080/19090, gatekeeper 18081, web e2e 18180/19190/18082/13002,
 UI 13000) and never touch the ones above, so a tests run and this stack can be up together.
@@ -55,7 +65,7 @@ UI 13000) and never touch the ones above, so a tests run and this stack can be u
 ## 1. Postgres, Redis and the schema
 
 ```sh
-(cd db-migration && docker compose up --build -d)   # Postgres, Redis, then Flyway migrate (V1..V11)
+(cd db-migration && docker compose up --build -d)   # Postgres, Redis, then Flyway migrate (V1..V38)
 ```
 
 `docker compose down -v` in `db-migration` resets everything. All services below read the database with these
@@ -86,7 +96,10 @@ export IDENTITY_ISSUER=http://localhost:8080
 export IDENTITY_SIGNING_KEY_FILE=$PWD/.local/k1.pem IDENTITY_SIGNING_KEY_ID=k1
 export IDENTITY_MFA_KEY=$(cat .local/mfa.key)
 export SETUP_ADMIN_PASSWORD='Correct-Horse-Battery-9'
-# optional, to really send reset / MFA mails through courier (step 6); empty: the links are logged
+# passkeys: the RP ID is the host without the port, so the sign in pages (8080), the portal (3004) and the admin app (3002)
+# share it; the default (the issuer host, also localhost) already works, the origins are listed to make it explicit
+export IDENTITY_WEBAUTHN_RP_ID=localhost IDENTITY_WEBAUTHN_ORIGINS=http://localhost:8080,http://localhost:3004,http://localhost:3002
+# optional, to get the reset / welcome / registration mails as files through courier (step 6); empty: the links are logged
 # export COURIER_TARGET=localhost:9091
 ```
 
@@ -162,7 +175,7 @@ Each app is its own Vite dev server on its own port. Start the ones you need, **
 | `admin` | `pnpm dev:admin` | http://localhost:3002 | identity administration: users, roles, clients, exchange policies, MFA |
 | `dict` | `pnpm dev:dict` | http://localhost:3000 | dictionary: look words up (English or English-Vietnamese), save words, export an Anki deck (needs `dictionary:word:read` / `dictionary:word:write` and the dictionary service) |
 | `bill` | `pnpm dev:bill` | http://localhost:3001 | same frame for the bill service, sample page `Invoices` |
-| `portal` | `pnpm dev:portal` | http://localhost:3004 | the root domain: the apps of the user (Dict for `member`, Bill for `billing`), profile, change password. `make up` turns registration on (`IDENTITY_REGISTRATION_ENABLED`): "Create an account" on the sign in page, the link to set the password is in the log of identity |
+| `portal` | `pnpm dev:portal` | http://localhost:3004 | the root domain: the apps of the user (Dict for `member`, Bill for `billing`), profile, change password, MFA and passkeys (the RP ID is `localhost`, so a passkey made on `localhost:3004` also signs in on `localhost:8080`). `make up` turns registration on (`IDENTITY_REGISTRATION_ENABLED`): "Create an account" on the sign in page, the link to set the password is in the log of identity |
 
 `make dev-admin`, `make dev-dict`, `make dev-bill` and `make dev-portal` do the same.
 
@@ -198,21 +211,35 @@ the app. The cookie session belongs to the gateway, so signing in on one app sig
   the page shows it.
 - **`API_BASE`** of each app is in `apps/<app>/public/config.js` (`http://localhost:8081`, the gateway of step 4).
 
-## 6. courier (optional)
+## 6. courier (on by default in `make up`)
 
-Only needed to deliver mails and Telegram messages (password reset, MFA notices). Without it identity logs the
-links when `ENV=local` and `COURIER_TARGET` is empty.
+The notification service: the mails of identity (welcome, password reset, MFA notices, registration request, approval and
+rejection), the bell of the web apps (inbox, realtime over SSE), the settings of the users, Telegram, webhooks, browser
+notifications and the admin screens (templates, announcements, delivery log). Locally nothing is sent: the worker writes
+each mail as `.local/mails/<UTC time>_<to>_<subject>.html` plus a `.txt` next to it (`MAIL_DIR`); open the HTML in a
+browser to read it and click the link. Without courier identity only logs the links when `ENV=local` and
+`COURIER_TARGET` is empty.
+
+`scripts/local.sh up` starts everything, with what courier needs already wired: the shared database (the `courier_*`
+tables come from `db-migration`, so start it with the schema of step 1), the client `courier-dev` (roles `service_registrar` and `user_directory`, policies `courier-dev -> identity` and
+`gatekeeper -> courier`; courier signs in to identity with its client credentials, like in a cluster, and registers its
+permissions), `COURIER_ISSUER` and `COURIER_JWKS_URL`, metrics on 9101 (courier) and 9102 (worker), and `WEBHOOK_ALLOW_PRIVATE=true`.
+By hand:
 
 ```sh
-# Redis is already running (step 1)
+# Redis and PostgreSQL are already running (step 1)
 cd courier
-PORT=9091 go run ./cmd/courier             # gRPC, open without auth because ENV=local
-HEALTH_ADDR=:8082 SMTP_HOST=localhost SMTP_PORT=1025 SMTP_FROM=noreply@example.com go run ./cmd/worker
+export IDENTITY_TARGET=localhost:9090 IDENTITY_TOKEN_URL=http://localhost:8080/oauth2/token IDENTITY_CLIENT_ID=courier-dev \
+       IDENTITY_CLIENT_SECRET="$(cat ../.local/courier.secret)" COURIER_ISSUER=http://localhost:8080 COURIER_JWKS_URL=http://localhost:8080/.well-known/jwks.json
+PORT=9091 METRICS_ADDR=:9101 WEBHOOK_ALLOW_PRIVATE=true go run ./cmd/courier   # gRPC, open to services because ENV=local
+HEALTH_ADDR=:8082 METRICS_ADDR=:9102 WEBHOOK_ALLOW_PRIVATE=true MAIL_DIR="$PWD/../.local/mails" go run ./cmd/worker
 ```
 
-Set `COURIER_TARGET=localhost:9091` in identity (step 3) and restart it. Sending needs `TELEGRAM_BOT_TOKEN` or
-SMTP (a local catcher such as MailHog on 1025 works); see `courier/README.md` for all variables and
-`courierctl` to send a test message.
+Set `COURIER_TARGET=localhost:9091` in identity (step 3) and restart it. Without `MAIL_DIR` the worker needs
+SMTP (a local catcher such as MailHog on 1025 works) or `TELEGRAM_BOT_TOKEN`. Telegram needs also
+`TELEGRAM_BOT_USERNAME` (courier) and Web Push the keys of `go run ./cmd/courierctl vapid`; the admin screens work with
+the local admin (`*`). See `courier/README.md` for all variables, `courier/docs/setup-notification.md` for the
+step by step guide and `courierctl` to send a test message.
 
 ## 7. Check it works
 
