@@ -46,3 +46,18 @@
 [submodule "mm-monitoring"]
 	path = mm-monitoring
 	url = https://github.com/huponx/mm-monitoring.git
+[submodule "billing"]
+	path = billing
+	url = https://github.com/huponx/billing.git
+[submodule "calendar"]
+	path = calendar
+	url = https://github.com/huponx/calendar.git
+[submodule "integration"]
+	path = integration
+	url = https://github.com/huponx/integration.git
+[submodule "finance"]
+	path = finance
+	url = https://github.com/huponx/finance.git
+[submodule "workspace"]
+	path = workspace
+	url = https://github.com/huponx/workspace.git
