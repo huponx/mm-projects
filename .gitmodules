@@ -61,3 +61,6 @@
 [submodule "workspace"]
 	path = workspace
 	url = https://github.com/huponx/workspace.git
+[submodule "audit"]
+	path = audit
+	url = https://github.com/huponx/audit.git

@@ -9,10 +9,10 @@ Workspace with the repositories of the platform. The root is not a git repositor
 | `dictionary` | gRPC dictionary service: word lookup, saved words, Anki export |
 | `courier` | gRPC notification gateway and its worker (mail, Telegram) |
 | `bvchain`, `bvreport` | Jobs that use courier |
-| `web` | Web apps (`dict`, `bill`, `admin`, `auth`) and the shared UI kit |
+| `web` | Web apps (`dict`, `bill`, `admin`, `auth`, `money`, `evn`) and the shared UI kit |
 | `gocommon` | Shared Go libraries |
 | `protos`, `protogen` | Protobuf contracts and the generated stubs |
-| `db-migration` | Flyway migrations, local Postgres and Redis (docker) |
+| `db-migration` | Flyway migrations (and a Postgres + Flyway compose for working on them) |
 | `actions` | Reusable GitHub workflows |
 | `charts`, `mm-deploy`, `mm-ansible` | Helm charts, ArgoCD Applications, cluster provisioning |
 
@@ -32,9 +32,10 @@ worker health 8081) are fine.
 | 3000 | web `dict` | HTTP (vite) | `web/apps/dict/vite.config.ts` | |
 | 3001 | web `bill` | HTTP (vite) | `web/apps/bill/vite.config.ts` | |
 | 3002 | web `admin` | HTTP (vite) | `web/apps/admin/vite.config.ts` | |
+| 3006 | web `evn` | HTTP (vite) | `web/apps/evn/vite.config.ts` | |
 | 3003 | web `auth` (only `pnpm dev:auth`; `make up` serves its build from identity) | HTTP (vite) | `web/apps/auth/vite.config.ts` | |
-| 5432 | Postgres | TCP (docker) | `db-migration/docker-compose.yml` | |
-| 6379 | Redis | TCP (docker) | `db-migration/docker-compose.yml` | |
+| 5432 | Postgres | TCP (docker) | `docker-compose.yml` | |
+| 6379 | Redis | TCP (docker) | `docker-compose.yml` | |
 | 8080 | identity | HTTP (OAuth/OIDC, sign in) | `HTTP_PORT` | 8080 |
 | 8081 | gatekeeper | HTTP | `PORT` | 8080 |
 | 8082 | courier worker | HTTP (health) | `HEALTH_ADDR` | `:8081` |

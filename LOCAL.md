@@ -44,9 +44,16 @@ large parts (the file is streamed through gatekeeper), start it with `DICTIONARY
 | gatekeeper (the gateway the web apps call) | 8081 | what `apps/*/public/config.js` points at |
 | dictionary gRPC (`make up` starts it; `WITH_DICTIONARY=0` skips it) | 9092 | `PORT` (`DICTIONARY_ISSUER`, `DICTIONARY_JWKS_URL`, `DICTIONARY_FILES_DIR=.local/files`; see `dictionary/.env.example`) |
 | dictionary-worker health (export jobs and cleanup; started with dictionary, without it an export job stays queued) | 8083 | `HEALTH_ADDR` (`DICTIONARY_FILES_DIR=.local/files`, the `DICTIONARY_EXPORT_*` of the API) |
+| workspace gRPC (personal and family workspaces, members, invitations; `make up` starts it, `WITH_FINANCE=0` skips it) | 9094 | `PORT` (`WORKSPACE_ISSUER`, `WORKSPACE_JWKS_URL`, `WORKSPACE_WEB_ORIGIN`; see `workspace/.env.example`) |
+| finance gRPC (accounts, ledger, budgets, debts, reports; started with workspace) | 9093 | `PORT` (`FINANCE_ISSUER`, `FINANCE_JWKS_URL`, `FINANCE_WORKSPACE_ADDR`; see `finance/.env.example`) |
+| calendar gRPC (the days off of each country, shared by the apps; `make up` starts it, `WITH_CALENDAR=0` skips it) | 9095 | `PORT` (`CALENDAR_ISSUER`, `CALENDAR_JWKS_URL`; see `calendar/.env.example`) |
+| billing gRPC (bills to pay and to collect, recurring templates, payments linked to finance; also runs its worker; `make up` starts it, `WITH_BILLING=0` skips it) | 9096 | `PORT` (`BILLING_ISSUER`, `BILLING_JWKS_URL`, `BILLING_WORKSPACE_ADDR`, `BILLING_FINANCE_ADDR`, `BILLING_IDENTITY_ADDR`, `BILLING_CLIENT_ID=billing-dev`; see `billing/.env.example`). workspace gets `WORKSPACE_BILLING_ADDR=localhost:9096` for the guard that refuses `bills_must_transfer` |
+| integration gRPC (provider connections: users link provider accounts, a worker pulls their data into normalized records, apps such as billing read them; also runs its worker; `make up` starts it, `WITH_INTEGRATION=0` skips it; setup and provider definitions: [`integration/docs/SETUP.md`](integration/docs/SETUP.md)) | 9097 | `PORT` (`INTEGRATION_ISSUER`, `INTEGRATION_JWKS_URL`, `INTEGRATION_AUTH_AUDIENCE`, `INTEGRATION_WORKSPACE_ADDR`, `INTEGRATION_IDENTITY_ADDR`, `INTEGRATION_CLIENT_ID=integration-dev`, `INTEGRATION_CREDENTIAL_KEYS` from `.local/integration-credential.key`). billing gets `BILLING_INTEGRATION_ADDR=localhost:9097` |
+| audit gRPC (the audit trail: user, workspace, billing, finance and dictionary actions, retention, exports, alerts; `make up` starts it, `WITH_AUDIT=0` skips it) | 9098 | `PORT` (`AUDIT_ISSUER`, `AUDIT_JWKS_URL`; see `audit/.env.example`) |
+| audit-worker health (stream consumer, purge by retention, exports, alerts, chain check; started with audit) | 8084 | `HEALTH_ADDR` |
 | courier gRPC (notifications, optional) | 9091 | `PORT` (default 9090, see below) |
 | courier worker health (optional) | 8082 | `HEALTH_ADDR` (default `:8081`, see below) |
-| web `dict` / `bill` / `admin` / `portal` | 3000 / 3001 / 3002 / 3004 | Vite dev servers |
+| web `dict` / `bill` / `admin` / `portal` / `money` / `evn` | 3000 / 3001 / 3002 / 3004 / 3005 / 3006 | Vite dev servers |
 
 Every process serves Prometheus metrics on its own `METRICS_ADDR` (the default `:9100` would collide), `curl localhost:<port>/metrics`:
 
@@ -56,6 +63,10 @@ Every process serves Prometheus metrics on its own `METRICS_ADDR` (the default `
 | identity | 9103 |
 | gatekeeper | 9104 |
 | dictionary / dictionary-worker | 9105 / 9106 |
+| finance / workspace | 9107 / 9108 |
+| calendar / billing | 9110 / 9111 |
+| integration | 9112 |
+| audit / audit-worker | 9113 / 9114 |
 
 identity and gatekeeper use their defaults for the other ports. The defaults of courier (gRPC 9090, worker health 8081) collide with
 identity and the gateway, so `courier/.env.example` moves them to 9091 and 8082 (this guide sets them explicitly too).
@@ -65,10 +76,10 @@ UI 13000) and never touch the ones above, so a tests run and this stack can be u
 ## 1. Postgres, Redis and the schema
 
 ```sh
-(cd db-migration && docker compose up --build -d)   # Postgres, Redis, then Flyway migrate (V1..V38)
+docker compose up --build -d   # at the repo root (or `make db`): Postgres, Redis, then Flyway migrate
 ```
 
-`docker compose down -v` in `db-migration` resets everything. All services below read the database with these
+`make reset` (or `docker compose down -v` at the repo root) resets everything. All services below read the database with these
 variables, export them in every terminal that starts a Go service:
 
 ```sh
@@ -113,7 +124,7 @@ export GATEKEEPER_CLIENT_SECRET=$(cat ../.local/gatekeeper.secret)
 SETUP_CONFIG='{"admin":{"email":"admin@example.com","keep_password":true},
   "clients":[{"id":"gatekeeper-dev","type":"confidential","resource":"gatekeeper","secret_env":"GATEKEEPER_CLIENT_SECRET",
     "redirect_uris":["http://localhost:8081/auth/callback"],
-    "post_logout_uris":["http://localhost:3000/","http://localhost:3001/","http://localhost:3002/","http://localhost:3004/"],
+    "post_logout_uris":["http://localhost:3000/","http://localhost:3001/","http://localhost:3002/","http://localhost:3004/","http://localhost:3005/","http://localhost:3006/"],
     "grants":["authorization_code","refresh_token","client_credentials","urn:ietf:params:oauth:grant-type:token-exchange"]}],
   "exchange_policies":[{"client":"gatekeeper-dev","audience":"identity","max_depth":1}]}' \
   go run ./cmd/identity-setup
@@ -141,7 +152,7 @@ cd gatekeeper
 make routes
 ENV=local PORT=8081 \
 GATEKEEPER_PUBLIC_URL=http://localhost:8081 \
-GATEKEEPER_UI_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3004 \
+GATEKEEPER_UI_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3004,http://localhost:3005,http://localhost:3006 \
 GATEKEEPER_ROUTES_FILE=$PWD/routes.local.yaml \
 GATEKEEPER_IDENTITY_ISSUER=http://localhost:8080 \
 GATEKEEPER_CLIENT_ID=gatekeeper-dev GATEKEEPER_CLIENT_SECRET=$(cat ../.local/gatekeeper.secret) \
@@ -174,10 +185,12 @@ Each app is its own Vite dev server on its own port. Start the ones you need, **
 | --- | --- | --- | --- |
 | `admin` | `pnpm dev:admin` | http://localhost:3002 | identity administration: users, roles, clients, exchange policies, MFA |
 | `dict` | `pnpm dev:dict` | http://localhost:3000 | dictionary: look words up (English or English-Vietnamese), save words, export an Anki deck (needs `dictionary:word:read` / `dictionary:word:write` and the dictionary service) |
+| `money` | `pnpm dev:money` | http://localhost:3005 | personal and family finance: accounts, transactions, transfers, budgets, debts, reports, with a workspace switcher (needs `finance:ledger:read` / `finance:ledger:write`, `workspace:workspace:read` / `workspace:workspace:write` and the finance and workspace services; the role `member` has them) |
+| `evn` | `pnpm dev:evn` | http://localhost:3006 | electricity usage read from the `integration` service (consumer name `evn`; needs a connected EVN source) |
 | `bill` | `pnpm dev:bill` | http://localhost:3001 | same frame for the bill service, sample page `Invoices` |
 | `portal` | `pnpm dev:portal` | http://localhost:3004 | the root domain: the apps of the user (Dict for `member`, Bill for `billing`), profile, change password, MFA and passkeys (the RP ID is `localhost`, so a passkey made on `localhost:3004` also signs in on `localhost:8080`). `make up` turns registration on (`IDENTITY_REGISTRATION_ENABLED`): "Create an account" on the sign in page, the link to set the password is in the log of identity |
 
-`make dev-admin`, `make dev-dict`, `make dev-bill` and `make dev-portal` do the same.
+`make dev-admin`, `make dev-dict`, `make dev-bill`, `make dev-evn` and `make dev-portal` do the same.
 
 The sign in pages (`web/apps/auth`) are not one of these: identity serves their build (step 3). To change them with hot
 reload run `pnpm dev:auth` (http://localhost:3003, it proxies `/auth-api` to identity on 8080) and open the page there.
@@ -194,7 +207,7 @@ Open an app: you are sent to the identity login page (`admin@example.com` / the 
 the app. The cookie session belongs to the gateway, so signing in on one app signs you in on the others too
 (same `localhost`).
 
-- **Ports are fixed** (`strictPort`): 3000, 3001, 3002 and 3004 are the origins registered in step 3 (post logout URIs)
+- **Ports are fixed** (`strictPort`): 3000, 3001, 3002, 3004, 3005 and 3006 are the origins registered in step 3 (post logout URIs)
   and in `GATEKEEPER_UI_ORIGINS` (step 4). If a port is taken Vite stops instead of choosing another one, because
   another port would be an unknown origin (CORS and logout would fail).
 - **`dict` talks to the dictionary service** (`/api/dictionary/...`, `make up` starts it; restart gatekeeper after

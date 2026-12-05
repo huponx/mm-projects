@@ -3,13 +3,13 @@
 .PHONY: help up backend web dict-seed dict-unseed dict-testdata-status down down-backend down-web down-all status logs setup db reset test upgrade zip unzip replace checkout main git-reset
 
 # The Go modules that have their own `make upgrade` (gocommon first: the others depend on it).
-GO_MODULES := gocommon identity gatekeeper dictionary courier bvchain
+GO_MODULES := gocommon identity gatekeeper dictionary courier bvchain workspace calendar finance billing integration audit
 
 help:
 	@printf '%s\n' \
-		'make up        Postgres/Redis + schema, identity-setup, identity, gatekeeper, dictionary and dictionary-worker, web apps (everything; card images and audio are stored in .local/files)' \
+		'make up        Postgres/Redis + schema, identity-setup, identity, gatekeeper, dictionary and dictionary-worker, workspace, calendar, finance, billing, integration and audit (and its worker), web apps (everything; card images and audio are stored in .local/files)' \
 		'make backend   the same without the web apps (card files in .local/files)' \
-		'make web       only the web apps (dict :3000, bill :3001, admin :3002)' \
+		'make web       only the web apps (dict :3000, bill :3001, admin :3002, portal :3004, money :3005, evn :3006)' \
 		'make down      stop identity, gatekeeper, dictionary, dictionary-worker, courier and the web apps (containers keep running)' \
 		'make down-backend  stop only identity, gatekeeper, dictionary, dictionary-worker and courier' \
 		'make down-web      stop only the web apps' \
@@ -28,10 +28,15 @@ help:
 		'make dict-seed   add saved words for a user to try the export in parts (N=60 words, KB=20 per word, EMAIL=admin@example.com)' \
 		'make dict-unseed   remove those words, the export jobs of the user and their part files' \
 		'make dict-testdata-status   how many seeded words and which export jobs the user has' \
-		'make test      go tests of identity, gatekeeper, dictionary, courier and the web checks' \
+		'make test      go tests of identity, gatekeeper, dictionary, courier, workspace, calendar, finance, billing, integration, audit and the web checks' \
 		'' \
 		'WITH_COURIER=0 make up   skip courier and its worker (they run by default; mails are written to .local/mails)' \
 		'WITH_DICTIONARY=0 make up   do not start the dictionary service (and no .local/files)' \
+		'WITH_FINANCE=0 make up      do not start workspace and finance (the money app, :3005)' \
+		'WITH_CALENDAR=0 make up     do not start the calendar service (days off per country)' \
+		'WITH_BILLING=0 make up      do not start the billing service (the bill app, :3001; workspace then does not guard bills when a member leaves)' \
+		'WITH_INTEGRATION=0 make up  do not start the integration service (provider connections; billing then gets no BILLING_INTEGRATION_ADDR)' \
+		'WITH_AUDIT=0 make up        do not start the audit service and its worker (the services then run without an audit trail)' \
 		'SETUP_ADMIN_PASSWORD=... make up   admin password (default in scripts/local.sh)'
 
 up:
@@ -85,6 +90,12 @@ test:
 	cd gatekeeper && go test -race ./...
 	cd dictionary && go test -race ./...
 	cd courier && go test ./...
+	cd workspace && go test -race ./...
+	cd calendar && go test -race ./...
+	cd finance && go test -race ./...
+	cd billing && go test -race ./...
+	cd integration && go test -race ./...
+	cd audit && go test -race ./...
 	cd web && pnpm run ci
 	@if command -v helm >/dev/null; then \
 		(cd dictionary/charts/dictionary && helm lint . -f ci/full-values.yaml) && \

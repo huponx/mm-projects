@@ -17,7 +17,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 EMAIL=${EMAIL:-admin@example.com}
 N=${N:-60}
 KB=${KB:-20}
-PSQL=${PSQL:-docker exec -i db-migration-postgres-1 psql -U postgres -d app}
+PSQL=${PSQL:-docker exec -i t-projects-postgres-1 psql -U postgres -d app}
 PREFIX=seedword
 
 case "$N" in '' | *[!0-9]*) echo "N must be a number" >&2; exit 2 ;; esac
